@@ -15,13 +15,21 @@ from icon_registration.losses import ICONLoss, to_floats
 
 from unigradicon import make_network
 
+# Reduce CUDA allocator fragmentation. Must be set before any CUDA allocations.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 input_shape = [1, 1, 175, 175, 175]
 
 BATCH_SIZE = 10
+# Stage 2 runs both netPhi and netPsi in the forward pass (~2x memory of stage 1).
+# Use a smaller batch size to avoid OOM.
+BATCH_SIZE_STAGE2 = 7 # was 5 for FINETUNE V1
 device_ids = [0]
 GPUS = len(device_ids)
-EXP_DIR = "../results/unigradiconV1/"
+EXP_DIR = "../results/unigradiconFINETUNE_V2/"
 DATA_NUM = 1000000
+FINETUNE_LR = 0.00002 # was 0.000005 for FINETUNE V1
+PAIRED_RATIO = 0.5
 
 DATASET_PATH = "/projects/bodymaps/Data/image_only/AbdomenAtlasPro/AbdomenAtlasPro"
 
@@ -47,7 +55,7 @@ def get_train_dataset():
         desired_shape=input_shape[2:],
         device="cpu",
         num_datapoints=DATA_NUM,
-        paired_ratio=0.3
+        paired_ratio=PAIRED_RATIO
     )
 
 
@@ -199,7 +207,7 @@ def train(
                 os.path.join(ckpt_dir, f"network_weights_{step}"),
             )
 
-        if step % eval_period == 0:
+        if eval_period > 0 and step % eval_period == 0:
             visualization_moving, visualization_fixed = next(iter(val_data_loader))
             visualization_moving = visualization_moving[:, :1].cuda()
             visualization_fixed = visualization_fixed[:, :1].cuda()
@@ -263,69 +271,112 @@ def _load_checkpoint(path: str):
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
+def _free_gpu(*objects):
+    """Delete objects and synchronously free their GPU memory."""
+    for obj in objects:
+        del obj
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+
+
 def train_two_stage(
     input_shape,
     data_loader,
     val_data_loader,
+    data_loader_stage2,
     output_dir,
     GPUS,
     steps,
     eval_period,
     save_period,
     resume_from,
+    resume_from_stage2,
+    start_stage2_from_stage1="",
+    finetune_from_pretrained=False,
+    learning_rate=0.00005,
 ):
-    net = make_network(input_shape, include_last_step=False)
-
     torch.cuda.set_device(device_ids[0])
     torch.backends.cudnn.enabled = True
     torch.backends.cudnn.benchmark = True
 
     # ── Stage 1 ──────────────────────────────────────────────────────────────
-    if resume_from:
-        print("Resume from:", resume_from)
-        net.regis_net.load_state_dict(_load_checkpoint(resume_from))
+    # Skip entirely when resuming from a stage 2 checkpoint.
+    if not resume_from_stage2 and not start_stage2_from_stage1:
+        net = make_network(input_shape, include_last_step=False)
 
-    if GPUS == 1:
-        net_par = net.cuda()
-    else:
-        net_par = torch.nn.DataParallel(
-            net, device_ids=device_ids, output_device=device_ids[0]
-        ).cuda()
+        if resume_from:
+            # Resuming an interrupted stage 1 run: restore network + optimizer.
+            print("Resuming stage 1 from:", resume_from)
+            net.regis_net.load_state_dict(_load_checkpoint(resume_from))
+        elif finetune_from_pretrained:
+            # get_unigradicon() returns a full 2-stage network
+            # (make_network with include_last_step=True). Inside that network
+            # the stage-1 subnet lives at pretrained.regis_net.netPhi, which
+            # matches our stage-1 net.regis_net exactly.
+            import unigradicon as _unigradicon
+            print("Loading pretrained UniGradICON weights for finetuning...")
+            pretrained = _unigradicon.get_unigradicon()
+            net.regis_net.load_state_dict(pretrained.regis_net.netPhi.state_dict())
+            del pretrained
+            print("Pretrained weights loaded.")
 
-    optimizer = torch.optim.Adam(net_par.parameters(), lr=0.00005)
+        if GPUS == 1:
+            net_par = net.cuda()
+        else:
+            net_par = torch.nn.DataParallel(
+                net, device_ids=device_ids, output_device=device_ids[0]
+            ).cuda()
 
-    if resume_from:
-        opt_ckpt = resume_from.replace("network_weights_", "optimizer_weights_")
-        optimizer.load_state_dict(_load_checkpoint(opt_ckpt))
+        optimizer = torch.optim.Adam(net_par.parameters(), lr=learning_rate)
 
-    net_par.train()
-    print("Starting Stage 1 training.")
+        if resume_from:
+            opt_ckpt = resume_from.replace("network_weights_", "optimizer_weights_")
+            optimizer.load_state_dict(_load_checkpoint(opt_ckpt))
 
-    stage1_dir = os.path.join(output_dir, "stage1") + "/"
-    os.makedirs(os.path.join(stage1_dir, "checkpoints"), exist_ok=True)
+        net_par.train()
+        print("Starting Stage 1 training.")
 
-    train(
-        net_par,
-        optimizer,
-        data_loader,
-        val_data_loader,
-        output_dir=stage1_dir,
-        unwrapped_net=net,
-        steps=steps[0],
-        eval_period=eval_period,
-        save_period=save_period,
-        data_augmenter=augment,
-    )
+        stage1_dir = os.path.join(output_dir, "stage1") + "/"
+        os.makedirs(os.path.join(stage1_dir, "checkpoints"), exist_ok=True)
 
-    stage1_final = os.path.join(stage1_dir, "checkpoints", "Step_1_final.trch")
-    torch.save(net.regis_net.state_dict(), stage1_final)
-    print(f"Stage 1 complete. Weights saved to {stage1_final}")
+        train(
+            net_par,
+            optimizer,
+            data_loader,
+            val_data_loader,
+            output_dir=stage1_dir,
+            unwrapped_net=net,
+            steps=steps[0],
+            eval_period=eval_period,
+            save_period=save_period,
+            data_augmenter=augment,
+        )
+
+        stage1_final = os.path.join(stage1_dir, "checkpoints", "Step_1_final.trch")
+        torch.save(net.regis_net.state_dict(), stage1_final)
+        print(f"Stage 1 complete. Weights saved to {stage1_final}")
+
+        stage1_state_dict = net.regis_net.state_dict()
+
+        # Explicitly free all stage 1 GPU memory before allocating stage 2.
+        _free_gpu(net, net_par, optimizer)
 
     # ── Stage 2 ──────────────────────────────────────────────────────────────
     net_2 = make_network(input_shape, include_last_step=True)
-    net_2.regis_net.netPhi.load_state_dict(net.regis_net.state_dict())
 
-    del net, net_par, optimizer
+    if resume_from_stage2:
+        # Resuming an interrupted stage 2 run: restore full stage 2 network.
+        print("Resuming stage 2 from:", resume_from_stage2)
+        net_2.regis_net.load_state_dict(_load_checkpoint(resume_from_stage2))
+    elif start_stage2_from_stage1:
+        # Stage 1 finished but stage 2 never saved a checkpoint.
+        # Load the stage 1 final weights into net_2's netPhi subnet and
+        # start stage 2 from scratch with a fresh optimizer.
+        print("Seeding stage 2 from stage 1 final weights:", start_stage2_from_stage1)
+        net_2.regis_net.netPhi.load_state_dict(_load_checkpoint(start_stage2_from_stage1))
+    else:
+        # Normal path: seed stage 2 with the stage 1 weights we just trained.
+        net_2.regis_net.netPhi.load_state_dict(stage1_state_dict)
 
     if GPUS == 1:
         net_2_par = net_2.cuda()
@@ -334,7 +385,12 @@ def train_two_stage(
             net_2, device_ids=device_ids, output_device=device_ids[0]
         ).cuda()
 
-    optimizer = torch.optim.Adam(net_2_par.parameters(), lr=0.00005)
+    optimizer = torch.optim.Adam(net_2_par.parameters(), lr=learning_rate)
+
+    if resume_from_stage2:
+        opt_ckpt = resume_from_stage2.replace("network_weights_", "optimizer_weights_")
+        optimizer.load_state_dict(_load_checkpoint(opt_ckpt))
+
     net_2_par.train()
     print("Starting Stage 2 training.")
 
@@ -344,7 +400,7 @@ def train_two_stage(
     train(
         net_2_par,
         optimizer,
-        data_loader,
+        data_loader_stage2,
         val_data_loader,
         output_dir=stage2_dir,
         unwrapped_net=net_2,
@@ -363,8 +419,39 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--resume_from", required=False, default="")
+    parser.add_argument(
+        "--resume_from", required=False, default="",
+        help="Resume an interrupted stage 1 run (loads network + optimizer state).",
+    )
+    parser.add_argument(
+        "--resume_from_stage2", required=False, default="",
+        help="Resume an interrupted stage 2 run. Skips stage 1 entirely and "
+             "restores the stage 2 network + optimizer from this checkpoint path.",
+    )
+    parser.add_argument(
+        "--start_stage2_from_stage1", required=False, default="",
+        help="Skip stage 1 and start stage 2 fresh, seeding net_2.regis_net.netPhi "
+             "from the given stage 1 final checkpoint (e.g. Step_1_final.trch). "
+             "Use when stage 1 completed but stage 2 crashed before saving any checkpoint.",
+    )
+    parser.add_argument(
+        "--finetune_from_pretrained", action="store_true", default=False,
+        help="Initialise from the public UniGradICON checkpoint via "
+             "unigradicon.get_unigradicon(). Optimizer is NOT restored "
+             "so training starts fresh at the finetuning LR.",
+    )
     args = parser.parse_args()
+
+    if args.resume_from and args.finetune_from_pretrained:
+        raise ValueError("--resume_from and --finetune_from_pretrained are mutually exclusive.")
+    if args.resume_from and args.resume_from_stage2:
+        raise ValueError("--resume_from and --resume_from_stage2 are mutually exclusive.")
+    if args.resume_from_stage2 and args.finetune_from_pretrained:
+        raise ValueError("--resume_from_stage2 and --finetune_from_pretrained are mutually exclusive.")
+    if args.start_stage2_from_stage1 and args.resume_from_stage2:
+        raise ValueError("--start_stage2_from_stage1 and --resume_from_stage2 are mutually exclusive.")
+    if args.start_stage2_from_stage1 and args.resume_from:
+        raise ValueError("--start_stage2_from_stage1 and --resume_from are mutually exclusive.")
 
     output_dir = make_output_dir(EXP_DIR)
     print(f"Output directory: {output_dir}")
@@ -386,16 +473,32 @@ if __name__ == "__main__":
         num_workers=16,
         drop_last=True,
     )
+    # Stage 2 uses a smaller batch size: netPhi + netPsi run in the same
+    # forward pass, consuming roughly 2x the GPU memory of stage 1.
+    dataloader_stage2 = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE_STAGE2 * GPUS,
+        shuffle=True,
+        num_workers=16,
+        drop_last=True,
+    )
     print("Finished data loading.")
+
+    lr = FINETUNE_LR if args.finetune_from_pretrained else 0.00005
 
     train_two_stage(
         input_shape,
         dataloader,
         val_dataloader,
+        dataloader_stage2,
         output_dir=output_dir,
         GPUS=GPUS,
-        steps=[10000, 2000],
-        eval_period=1000,
-        save_period=1000,
+        steps=[20_000, 7_000], # try to maintain approximately 4:1 ratio from unigradicon
+        eval_period=500,
+        save_period=500,
         resume_from=args.resume_from,
+        resume_from_stage2=args.resume_from_stage2,
+        start_stage2_from_stage1=args.start_stage2_from_stage1,
+        finetune_from_pretrained=args.finetune_from_pretrained,
+        learning_rate=lr,
     )
